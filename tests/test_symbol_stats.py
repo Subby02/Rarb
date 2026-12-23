@@ -24,22 +24,27 @@ def test_one_symbol(tmp_path, capsys, monkeypatch):
 
     cli.symbol_stats(Config(), store, "CC", 7, False)
     out = capsys.readouterr().out
-    summary = {line.split()[0]: line.split() for line in out.splitlines() if line.startswith("조합")}
-    # 횟수, 미완결, 평균 3분 35초, 최장 6분 40초, 총 7분 10초, 평균 (1+2+4)/3, 최고, 1/5/10분 이상
-    assert summary["조합2"][3:] == [
-        "2", "0", "3분", "35초", "6분", "40초", "7분", "10초", "+2.33%", "+4.00%", "1", "1", "0",
+    summary = {}
+    for line in out.splitlines():
+        if line.startswith("조합"):
+            summary.setdefault(line.split()[0], line.split())  # 첫 번째 표
+    # 횟수, 미완결, 평균과 중간 3분 35초, 최장 6분 40초, 총 7분 10초,
+    # 평균 (1+2+4)/3, 건별 평균 1과 3의 중간, 최고, 1/5/10분 이상
+    assert summary["조합2"][1:] == [
+        "2", "0", "3분", "35초", "3분", "35초", "6분", "40초", "7분", "10초",
+        "+2.33%", "+2.00%", "+4.00%", "1", "1", "0",
     ]
-    assert summary["조합5"][3:6] == ["1", "1", "-"]
+    assert summary["조합5"][1:5] == ["1", "1", "-", "-"]
     assert "진행 중" in out and "+9.00%" not in out
 
     # 전체 표의 종목 줄과 조합 줄도 같은 값을 보여야 한다
     cli.stats(Config(), store, 7, False)
     lines = [line.split() for line in capsys.readouterr().out.splitlines()]
     (cc,) = [x for x in lines if x[:3] == ["CC", "2", "0"]]
-    assert cc[3:] == summary["조합2"][5:]
-    # 조합2 = CC 2건 + DBR 1건(10초, 9%): 평균 순수익 (1+2+4+9)/4
-    (combo2,) = [x for x in lines if x and x[0] == "조합2"]
-    assert combo2[-5:] == ["+4.00%", "+9.00%", "1", "1", "0"]
+    assert cc[3:] == [*summary["조합2"][3:], "-"]  # 가격을 남기지 않아 원인은 비어 있다
+    # 조합2 = CC 2건 + DBR 1건(10초, 9%): 평균 순수익 (1+2+4+9)/4, 건별 평균 1, 3, 9의 중간
+    combo2 = next(x for x in lines if x and x[0] == "조합2")
+    assert combo2[-6:] == ["+4.00%", "+3.00%", "+9.00%", "1", "1", "0"]
 
     cli.symbol_stats(Config(), store, "WAVES", 7, False)
     out = capsys.readouterr().out

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .calc import Profit
+from .causes import Moves, Prices, moves
 
 # 에피소드 구분
 ALERT = "알람"
@@ -58,6 +59,11 @@ class Episode:
     ended_at: float | None = None
     end_reason: str | None = None
     combo: int | None = None
+    # 순수익이 가장 높았던 순간부터 임계값 아래로 내려갈 때까지의 변동 (%). 다른 사유로 끝나면 None
+    bithumb_move: float | None = None
+    bybit_move: float | None = None
+    usdt_move: float | None = None
+    arrived_move: float | None = None
     id: int | None = None
 
     @property
@@ -67,6 +73,12 @@ class Episode:
     @property
     def avg_net(self) -> float:
         return self.sum_net / self.samples
+
+    @property
+    def moves(self) -> Moves | None:
+        if self.bithumb_move is None:
+            return None
+        return Moves(self.bithumb_move, self.bybit_move, self.usdt_move, self.arrived_move)
 
     @property
     def partial(self) -> bool:
@@ -89,6 +101,7 @@ class Tracker:
         self.suspect_gross = suspect_gross_pct
         self.active: dict[Key, Episode] = {}
         self._seen: dict[Key, float] = {}
+        self._peaks: dict[Key, Prices | None] = {}  # 진행 중인 건이 최고 순수익이었을 때의 가격
 
     def touch(self, key: Key, ts: float) -> None:
         """임계값을 넘지 않은 것이 확실한 관찰. 진행 중이 아닌 것에만 쓴다."""
@@ -109,12 +122,14 @@ class Tracker:
             if net is None:
                 return events + [self._end(key, obs.ts, THIN)]
             if net < self.exit:
-                return events + [self._end(key, obs.ts, BELOW)]
+                return events + [self._end(key, obs.ts, BELOW, obs.profit.prices)]
             kind = self._kind(obs)
             if kind == episode.kind:
                 episode.last_seen = obs.ts
                 episode.last_net = net
-                episode.peak_net = max(episode.peak_net, net)
+                if net > episode.peak_net:
+                    episode.peak_net = net
+                    self._peaks[key] = obs.profit.prices
                 if obs.sample:
                     episode.sum_net += net
                     episode.samples += 1
@@ -128,6 +143,7 @@ class Tracker:
                 start_net=net, last_net=net, peak_net=net, sum_net=net, combo=obs.combo,
             )
             self.active[key] = episode
+            self._peaks[key] = obs.profit.prices
             events.append(Event("start", episode))
         return events
 
@@ -144,8 +160,12 @@ class Tracker:
             return [self._end(key, episode.last_seen, DATA_GAP)]
         return []
 
-    def _end(self, key: Key, ts: float, reason: str) -> Event:
+    def _end(self, key: Key, ts: float, reason: str, prices: Prices | None = None) -> Event:
         episode = self.active.pop(key)
+        peak = self._peaks.pop(key)
+        if peak and prices:
+            m = moves(peak, prices)
+            episode.bithumb_move, episode.bybit_move, episode.usdt_move, episode.arrived_move = m
         episode.ended_at = ts
         episode.end_reason = reason
         return Event("end", episode)

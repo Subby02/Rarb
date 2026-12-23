@@ -3,12 +3,15 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import astuple, dataclass
 from pathlib import Path
+from statistics import median
 
+from .causes import GROUPS, Moves, group
 from .tracker import STOPPED, UNFINISHED, Episode
 
 _COLUMNS = (
     "symbol, direction, kind, threshold_pct, started_at, last_seen, partial_start, "
-    "start_net, last_net, peak_net, sum_net, samples, ended_at, end_reason, combo"
+    "start_net, last_net, peak_net, sum_net, samples, ended_at, end_reason, combo, "
+    "bithumb_move, bybit_move, usdt_move, arrived_move"
 )
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS episodes (
@@ -27,9 +30,20 @@ CREATE TABLE IF NOT EXISTS episodes (
     samples INTEGER NOT NULL,
     ended_at REAL,
     end_reason TEXT,
-    combo INTEGER
+    combo INTEGER,
+    bithumb_move REAL,
+    bybit_move REAL,
+    usdt_move REAL,
+    arrived_move REAL
 )
 """
+
+
+# 처음 만든 뒤에 생긴 열. 예전 DB를 열면 추가한다
+_ADDED = {
+    "combo": "INTEGER", "bithumb_move": "REAL", "bybit_move": "REAL", "usdt_move": "REAL",
+    "arrived_move": "REAL",
+}
 
 
 HOLDS = (1, 5, 10)  # 이만큼(분) 이상 유지된 횟수를 센다
@@ -41,17 +55,21 @@ class AlreadyRunning(Exception):
 
 @dataclass(frozen=True)
 class Stat:
-    symbol: str
-    direction: str
-    kind: str
+    combo: int
+    symbol: str | None  # 조합 전체를 합친 것이면 None
+    kind: str | None
+    symbols: int  # 종목 수
     count: int
     partial: int  # 시작이나 끝을 보지 못한 횟수
     avg_seconds: float | None  # 시작과 끝을 모두 본 건만의 평균
+    median_seconds: float | None  # 위와 같은 건의 중간값
     max_seconds: float
     total_seconds: float
     peak_net: float
     sum_net: float
     samples: int
+    median_net: float  # 건별 평균 순수익의 중간값
+    causes: tuple[int, ...]  # 임계값 아래로 내려간 원인(GROUPS)별 횟수
     holds: tuple[int, ...]  # HOLDS의 각 시간 이상 유지된 횟수
 
     @property
@@ -59,14 +77,33 @@ class Stat:
         return self.sum_net / self.samples
 
 
+class _Median:
+    def __init__(self) -> None:
+        self.values: list[float] = []
+
+    def step(self, value: float | None) -> None:
+        if value is not None:
+            self.values.append(value)
+
+    def finalize(self) -> float | None:
+        return median(self.values) if self.values else None
+
+
+def _cause(direction: str, *m: float | None) -> str | None:
+    return None if m[0] is None else group(direction, Moves(*m))
+
+
 class Store:
     def __init__(self, path: Path):
         self._db = sqlite3.connect(path)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute(_SCHEMA)
-        # 조합 기능이 생기기 전에 만든 DB
-        if "combo" not in {row[1] for row in self._db.execute("PRAGMA table_info(episodes)")}:
-            self._db.execute("ALTER TABLE episodes ADD COLUMN combo INTEGER")
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(episodes)")}
+        for name, kind in _ADDED.items():
+            if name not in columns:
+                self._db.execute(f"ALTER TABLE episodes ADD COLUMN {name} {kind}")
+        self._db.create_aggregate("median", 1, _Median)
+        self._db.create_function("cause", 5, _cause, deterministic=True)
         self._db.commit()
         self._path = path
         self._lock: sqlite3.Connection | None = None
@@ -107,24 +144,50 @@ class Store:
     def stats(
         self, threshold_pct: float, since: float, kinds: tuple[str, ...], combo: int
     ) -> list[Stat]:
-        duration = "(COALESCE(ended_at, last_seen) - started_at)"
-        partial = f"(partial_start OR ended_at IS NULL OR end_reason IN ({_marks(UNFINISHED)}))"
-        holds = ", ".join(f"SUM({duration} >= {minutes * 60})" for minutes in HOLDS)
+        """한 조합의 종목별 통계. 총 유지 시간이 긴 것부터."""
+        return self._stats(
+            "symbol, kind", "symbol, kind", "combo = ?", threshold_pct, since, kinds, combo
+        )
+
+    def totals(
+        self, threshold_pct: float, since: float, kinds: tuple[str, ...], symbol: str | None = None
+    ) -> dict[int, Stat]:
+        """조합별 통계. symbol을 주면 그 종목만."""
+        rows = self._stats(
+            "NULL, NULL", "combo", "combo IS NOT NULL AND symbol = COALESCE(?, symbol)",
+            threshold_pct, since, kinds, symbol,
+        )
+        return {row.combo: row for row in rows}
+
+    def _stats(
+        self, names: str, by: str, where: str, threshold_pct: float, since: float,
+        kinds: tuple[str, ...], value: object,
+    ) -> list[Stat]:
+        causes = ", ".join(f"COALESCE(SUM(cause = '{g}'), 0)" for g in GROUPS)
+        holds = ", ".join(f"SUM(seconds >= {minutes * 60})" for minutes in HOLDS)
         rows = self._db.execute(
             f"""
-            SELECT symbol, direction, kind, COUNT(*), SUM({partial}),
-                   AVG(CASE WHEN NOT {partial} THEN {duration} END),
-                   MAX({duration}), SUM({duration}) AS total, MAX(peak_net),
-                   SUM(sum_net), SUM(samples), {holds}
-            FROM episodes
-            WHERE ABS(threshold_pct - ?) < 1e-9 AND last_seen >= ? AND kind IN ({_marks(kinds)})
-                  AND combo = ?
-            GROUP BY symbol, direction, kind
-            ORDER BY total DESC, symbol
+            WITH e AS MATERIALIZED (
+                SELECT combo, symbol, kind, peak_net, sum_net, samples,
+                       COALESCE(ended_at, last_seen) - started_at AS seconds,
+                       partial_start OR ended_at IS NULL
+                           OR end_reason IN ({_marks(UNFINISHED)}) AS partial,
+                       cause(direction, bithumb_move, bybit_move, usdt_move, arrived_move) AS cause
+                FROM episodes
+                WHERE ABS(threshold_pct - ?) < 1e-9 AND last_seen >= ?
+                      AND kind IN ({_marks(kinds)}) AND {where}
+            )
+            SELECT combo, {names}, COUNT(DISTINCT symbol), COUNT(*), SUM(partial),
+                   AVG(CASE WHEN NOT partial THEN seconds END),
+                   median(CASE WHEN NOT partial THEN seconds END),
+                   MAX(seconds), SUM(seconds) AS total, MAX(peak_net), SUM(sum_net), SUM(samples),
+                   median(sum_net / samples), {causes}, {holds}
+            FROM e GROUP BY {by} ORDER BY total DESC, symbol
             """,
-            (*UNFINISHED, *UNFINISHED, threshold_pct, since, *kinds, combo),
+            (*UNFINISHED, threshold_pct, since, *kinds, value),
         )
-        return [Stat(*row[:-len(HOLDS)], holds=row[-len(HOLDS):]) for row in rows]
+        a, b = -len(GROUPS) - len(HOLDS), -len(HOLDS)
+        return [Stat(*row[:a], causes=row[a:b], holds=row[b:]) for row in rows]
 
     def episodes(self, symbol: str, threshold_pct: float, since: float) -> list[Episode]:
         """한 종목의 기록. 최근 것부터."""

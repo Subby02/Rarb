@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .causes import Prices
 from .config import Config
 from .directions import TO_BITHUMB
 from .routes import NO_FEE, Route, received
@@ -22,6 +23,7 @@ class Book:
 class Profit:
     net_pct: float  # 매매 수수료와 입출금 수수료를 모두 뺀 값
     gross_pct: float  # 수수료를 빼기 전 값
+    prices: Prices | None = None  # 끝난 원인을 가릴 때 쓴다
 
 
 def buy(asks: Levels, money: float) -> float | None:
@@ -47,11 +49,11 @@ def sell(bids: Levels, qty: float) -> float | None:
     return None
 
 
-def _final_krw(
+def _amounts(
     direction: str, krw: float, bithumb: Book, bybit: Book, usdt: Book,
     bithumb_fee: float, bybit_fee: float, route: Route,
-) -> float | None:
-    # 각 단계는 앞 단계의 수량을 받아 다음 수량을 돌려준다. 채울 수 없으면 None.
+) -> list[float] | None:
+    """투입 원화부터 최종 원화까지 각 단계의 수량. 채울 수 없으면 None."""
     if direction == TO_BITHUMB:
         steps = [
             lambda x: _after(buy(usdt.asks, x), bithumb_fee),
@@ -66,12 +68,20 @@ def _final_krw(
             lambda x: _after(sell(bybit.bids, x), bybit_fee),
             lambda x: _after(sell(usdt.bids, x), bithumb_fee),
         ]
-    amount: float | None = krw
+    amounts = [krw]
     for step in steps:
-        amount = step(amount)
+        amount = step(amounts[-1])
         if amount is None:
             return None
-    return amount
+        amounts.append(amount)
+    return amounts
+
+
+def _prices(direction: str, amounts: list[float]) -> Prices:
+    krw, a, b, c, final = amounts
+    if direction == TO_BITHUMB:
+        return Prices(bithumb=final / c, bybit=a / b, usdt=krw / a, arrived=c / b)
+    return Prices(bithumb=krw / a, bybit=c / b, usdt=final / c, arrived=b / a)
 
 
 def _after(amount: float | None, fee: float) -> float | None:
@@ -110,14 +120,15 @@ def profit(
 
     route는 코인을 옮길 네트워크. 생략하면 출금 수수료를 빼지 않는다.
     """
-    gross = _final_krw(direction, krw, bithumb, bybit, usdt, 0, 0, NO_FEE)
-    after_fee = _final_krw(
+    gross = _amounts(direction, krw, bithumb, bybit, usdt, 0, 0, NO_FEE)
+    after_fee = _amounts(
         direction, krw, bithumb, bybit, usdt,
         cfg.bithumb_fee_pct / 100, cfg.bybit_fee_pct / 100, route,
     )
     if gross is None or after_fee is None:
         return None
     return Profit(
-        net_pct=(after_fee / krw - 1) * 100 - cfg.extra_cost_pct,
-        gross_pct=(gross / krw - 1) * 100,
+        net_pct=(after_fee[-1] / krw - 1) * 100 - cfg.extra_cost_pct,
+        gross_pct=(gross[-1] / krw - 1) * 100,
+        prices=_prices(direction, after_fee),
     )

@@ -7,10 +7,11 @@ import sys
 import time
 import tomllib
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .causes import GROUPS, describe
 from .combos import AMOUNTS, COMBOS, fmt_krw
 from .config import ROOT, Config, bybit_key, load
 from .directions import DIRECTIONS, TO_BITHUMB
@@ -27,9 +28,12 @@ STAT_ROWS = 10  # 조합별 통계에서 보여줄 종목 수
 RECENT_ROWS = 20  # 종목 통계에서 보여줄 최근 기록 수
 HOLD_HEADERS = tuple(f"{minutes}분+" for minutes in HOLDS)
 RED, GREEN, DIM, RESET = "\033[91m", "\033[92m", "\033[2m", "\033[0m"
-PARTIAL_NOTE = (
-    "미완결: 시작이나 끝을 보지 못한 건. 평균 유지에서는 빠지고, 나머지에는 본 만큼만 들어갑니다.\n"
-    f"{'·'.join(HOLD_HEADERS)}: 그 시간 이상 유지된 횟수"
+STAT_NOTE = (
+    "미완결: 시작이나 끝을 보지 못한 건. 평균·중간 유지에서는 빠지고, 나머지에는 본 만큼만 들어갑니다.\n"
+    "중간: 순서대로 세웠을 때 가운데 값. 중간 순수익은 건별 평균 순수익의 가운데 값입니다.\n"
+    f"{'·'.join(HOLD_HEADERS)}: 그 시간 이상 유지된 횟수\n"
+    "종료 원인: 순수익이 가장 높았던 순간보다 어느 거래소의 가격이 불리하게 움직여 끝났는지.\n"
+    "  그 외는 USDT 가격이나 출금 수수료 때문인 건. 임계값 하회로 끝난 건만 세고, 원인을 남기기 전의 기록은 빠집니다."
 )
 
 
@@ -51,6 +55,16 @@ def fmt_fee(chain: Chain) -> str:
     if chain.fee:
         parts.insert(0, f"{chain.fee:,.8f}".rstrip("0").rstrip(".") + "개")
     return "+".join(parts) or "무료"
+
+
+def fmt_cause(ep: Episode) -> str:
+    """예: ': 빗썸 상승 / 최고점보다 빗썸 +0.62%, 바이비트 -0.05%'"""
+    m = ep.moves
+    if m is None:
+        return ""
+    cause = describe(ep.direction, m)
+    text = f": {cause} / 최고점보다 빗썸 {m.bithumb:+.2f}%, 바이비트 {m.bybit:+.2f}%"
+    return text + (f", USDT {m.usdt:+.2f}%" if "USDT" in cause else "")
 
 
 def pad(text: str, width: int, right: bool = False) -> str:
@@ -95,7 +109,7 @@ class Console:
             more = " 이상" if ep.partial else ""
             self.line(
                 f"[종료] {head}  유지 {fmt_duration(ep.duration)}{more}  "
-                f"최고 {ep.peak_net:+.2f}%  ({ep.end_reason})", RED,
+                f"최고 {ep.peak_net:+.2f}%  ({ep.end_reason}{fmt_cause(ep)})", RED,
             )
 
     def beat(self, monitor: Monitor) -> None:
@@ -176,51 +190,66 @@ def watch(cfg: Config, store: Store, key: tuple[str, str] | None) -> int:
 
 # 통계 ----------------------------------------------------------------------------
 
+STAT_HEADERS = ("횟수", "미완결", "평균 유지", "중간 유지", "최장 유지", "총 유지",
+                "평균 순수익", "중간 순수익", "최고", *HOLD_HEADERS)
+STAT_WIDTHS = (6, 6, 11, 11, 11, 11, 11, 11, 8, 5, 5, 5)
+
+
 def stats(cfg: Config, store: Store, days: float, show_all: bool) -> int:
     kinds = (ALERT, BLOCKED, SUSPECT) if show_all else (ALERT,)
     since = time.time() - days * 86400
-    found = {n: store.stats(cfg.threshold_pct, since, kinds, n) for n in COMBOS}
+    totals = store.totals(cfg.threshold_pct, since, (ALERT,))
     print(f"최근 {days:g}일, 임계값 {cfg.threshold_pct:g}%\n")
     print_table(
-        [("조합", "방향", "금액", "대상", "종목", "횟수", "미완결", "평균 유지", "최장 유지",
-          "평균 순수익", "최고", *HOLD_HEADERS)]
-        + [_combo_row(n, [r for r in rows if r.kind == ALERT]) for n, rows in found.items()],
-        widths=(6, 14, 8, 14, 5, 6, 6, 12, 12, 11, 8, 5, 5, 6), right=(2, *range(4, 14)),
+        [("조합", "종목", *STAT_HEADERS)] + [
+            (f"조합{n}", str(totals[n].symbols), *_stat_cells(totals[n])) if n in totals
+            else (f"조합{n}", "0", "0") for n in COMBOS
+        ],
+        widths=(6, 5, *STAT_WIDTHS), right=range(1, 14),
     )
-    for n, rows in found.items():
-        if rows:
-            print(f"\n■ 조합{n}: {COMBOS[n].name}")
-            _print_symbols(rows[:STAT_ROWS], show_all)
+    _print_causes(totals, COMBOS)
+    for n, combo in COMBOS.items():
+        if rows := store.stats(cfg.threshold_pct, since, kinds, n):
+            print(f"\n■ 조합{n}: {combo.name}")
+            print_table(
+                [("종목", *STAT_HEADERS, "주 종료 원인", "구분" if show_all else "")] + [
+                    (r.symbol, *_stat_cells(r), _main_cause(r), r.kind if show_all else "")
+                    for r in rows[:STAT_ROWS]
+                ],
+                widths=(8, *STAT_WIDTHS, 13, 0), right=range(1, 14),
+            )
             if len(rows) > STAT_ROWS:
                 print(f"  … 총 유지 시간이 긴 {STAT_ROWS}개만 표시 (전체 {len(rows)}개)")
-    print(f"\n{PARTIAL_NOTE}")
+    print(f"\n{STAT_NOTE}")
     print("종목 하나를 자세히 보려면: stats 종목이름 (예: stats CC)")
     _print_other_thresholds(cfg, store)
     return 0
 
 
 def symbol_stats(cfg: Config, store: Store, symbol: str, days: float, show_all: bool) -> int:
-    found = store.episodes(symbol, cfg.threshold_pct, time.time() - days * 86400)
-    episodes = [e for e in found if show_all or e.kind == ALERT]
+    kinds = (ALERT, BLOCKED, SUSPECT) if show_all else (ALERT,)
+    since = time.time() - days * 86400
+    found = store.episodes(symbol, cfg.threshold_pct, since)
+    episodes = [e for e in found if e.kind in kinds]
     print(f"{symbol}, 최근 {days:g}일, 임계값 {cfg.threshold_pct:g}%\n")
     if episodes:
-        table = [("조합", "방향", "금액", "횟수", "미완결", "평균 유지", "최장 유지", "총 유지",
-                  "평균 순수익", "최고", *HOLD_HEADERS)]
-        for n in COMBOS:
-            if mine := [e for e in episodes if e.combo == n]:
-                table.append(_symbol_row(n, mine))
+        totals = store.totals(cfg.threshold_pct, since, kinds, symbol)
         print_table(
-            table, widths=(6, 14, 8, 6, 6, 12, 12, 12, 11, 8, 5, 5, 6), right=range(2, 13)
+            [("조합", *STAT_HEADERS)]
+            + [(f"조합{n}", *_stat_cells(totals[n])) for n in COMBOS if n in totals],
+            widths=(6, *STAT_WIDTHS), right=range(1, 13),
         )
-        print("\n■ 최근 기록")
+        _print_causes(totals, [n for n in COMBOS if n in totals])
+        print("\n■ 최근 기록 (빗썸·바이비트: 순수익이 가장 높았던 순간부터 끝날 때까지의 가격 변동)")
         print_table(
-            [("시작", "조합", "유지", "평균 순수익", "최고", "종료 사유", "구분" if show_all else "")]
+            [("시작", "조합", "유지", "평균 순수익", "최고", "빗썸", "바이비트", "종료 사유",
+              "구분" if show_all else "")]
             + [_episode_row(e, show_all) for e in episodes[:RECENT_ROWS]],
-            widths=(15, 7, 18, 12, 9, 26, 0), right=(2, 3, 4),
+            widths=(15, 7, 18, 12, 9, 8, 9, 26, 0), right=range(2, 7),
         )
         if len(episodes) > RECENT_ROWS:
             print(f"  … 최근 {RECENT_ROWS}건만 표시 (전체 {len(episodes)}건)")
-        print(f"\n{PARTIAL_NOTE}")
+        print(f"\n{STAT_NOTE}")
     else:
         print("알람 기록이 없습니다.")
     if hidden := len(found) - len(episodes):
@@ -229,26 +258,45 @@ def symbol_stats(cfg: Config, store: Store, symbol: str, days: float, show_all: 
     return 0
 
 
-def _symbol_row(n: int, episodes: list[Episode]) -> tuple[str, ...]:
-    whole = [e.duration for e in episodes if not e.partial]
-    durations = [e.duration for e in episodes]
-    samples = sum(e.samples for e in episodes)
+def _stat_cells(s: Stat) -> tuple[str, ...]:
     return (
-        f"조합{n}", COMBOS[n].direction, fmt_krw(COMBOS[n].krw), str(len(episodes)),
-        str(len(episodes) - len(whole)),
-        fmt_duration(sum(whole) / len(whole)) if whole else "-",
-        fmt_duration(max(durations)), fmt_duration(sum(durations)),
-        f"{sum(e.sum_net for e in episodes) / samples:+.2f}%",
-        f"{max(e.peak_net for e in episodes):+.2f}%",
-        *(str(sum(d >= m * 60 for d in durations)) for m in HOLDS),
+        str(s.count), str(s.partial),
+        *("-" if t is None else fmt_duration(t) for t in (s.avg_seconds, s.median_seconds)),
+        fmt_duration(s.max_seconds), fmt_duration(s.total_seconds),
+        f"{s.avg_net:+.2f}%", f"{s.median_net:+.2f}%", f"{s.peak_net:+.2f}%", *map(str, s.holds),
     )
 
 
+def _print_causes(totals: dict[int, Stat], combos: Iterable[int]) -> None:
+    print("\n■ 종료 원인")
+    rows = []
+    for n in combos:
+        combo = COMBOS[n]
+        counts = totals[n].causes if n in totals else (0,) * len(GROUPS)
+        known = sum(counts)
+        rows.append((
+            f"조합{n}", combo.direction, fmt_krw(combo.krw), combo.target,
+            *(f"{c} ({c / known:.0%})" if known else "-" for c in counts),
+        ))
+    print_table(
+        [("조합", "방향", "금액", "대상", *GROUPS)] + rows,
+        widths=(6, 14, 8, 14, *(12,) * len(GROUPS)), right=(2, *range(4, 4 + len(GROUPS))),
+    )
+
+
+def _main_cause(s: Stat) -> str:
+    top = max(s.causes)
+    return f"{GROUPS[s.causes.index(top)]} {top / sum(s.causes):.0%}" if top else "-"
+
+
 def _episode_row(e: Episode, show_all: bool) -> tuple[str, ...]:
+    m = e.moves
     return (
         f"{datetime.fromtimestamp(e.started_at, KST):%m-%d %H:%M:%S}", f"조합{e.combo}",
         fmt_duration(e.duration) + (" 이상" if e.partial else ""),
-        f"{e.avg_net:+.2f}%", f"{e.peak_net:+.2f}%", e.end_reason or "진행 중",
+        f"{e.avg_net:+.2f}%", f"{e.peak_net:+.2f}%",
+        *([f"{x:+.2f}%" for x in (m.bithumb, m.bybit)] if m else ["-", "-"]),
+        describe(e.direction, m) if m else e.end_reason or "진행 중",
         e.kind if show_all else "",
     )
 
@@ -257,35 +305,6 @@ def _print_other_thresholds(cfg: Config, store: Store) -> None:
     others = [f"{t:g}% ({n}건)" for t, n in store.thresholds() if abs(t - cfg.threshold_pct) > 1e-9]
     if others:
         print(f"다른 임계값의 기록: {', '.join(others)}. --threshold로 볼 수 있습니다.")
-
-
-def _combo_row(n: int, alerts: list[Stat]) -> tuple[str, ...]:
-    combo = COMBOS[n]
-    count, partial = sum(r.count for r in alerts), sum(r.partial for r in alerts)
-    seconds = sum(r.avg_seconds * (r.count - r.partial) for r in alerts if r.avg_seconds is not None)
-    return (
-        f"조합{n}", combo.direction, fmt_krw(combo.krw), combo.target,
-        str(len(alerts)), str(count), str(partial),
-        fmt_duration(seconds / (count - partial)) if count > partial else "-",
-        fmt_duration(max(r.max_seconds for r in alerts)) if alerts else "-",
-        f"{sum(r.sum_net for r in alerts) / sum(r.samples for r in alerts):+.2f}%" if alerts else "-",
-        f"{max(r.peak_net for r in alerts):+.2f}%" if alerts else "-",
-        *(str(sum(r.holds[i] for r in alerts)) for i in range(len(HOLDS))),
-    )
-
-
-def _print_symbols(rows: list[Stat], show_all: bool) -> None:
-    table = [("종목", "횟수", "미완결", "평균 유지", "최장 유지", "총 유지", "평균 순수익", "최고",
-              *HOLD_HEADERS, "구분" if show_all else "")]
-    for r in rows:
-        table.append((
-            r.symbol, str(r.count), str(r.partial),
-            "-" if r.avg_seconds is None else fmt_duration(r.avg_seconds),
-            fmt_duration(r.max_seconds), fmt_duration(r.total_seconds),
-            f"{r.avg_net:+.2f}%", f"{r.peak_net:+.2f}%", *map(str, r.holds),
-            r.kind if show_all else "",
-        ))
-    print_table(table, widths=(10, 6, 6, 12, 12, 12, 11, 8, 5, 5, 6, 0), right=range(1, 11))
 
 
 # 목록 ----------------------------------------------------------------------------

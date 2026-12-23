@@ -69,8 +69,13 @@ def test_stats_are_split_by_combo(tmp_path, capsys, monkeypatch):
     cli.stats(Config(), store, 7, False)
     out = capsys.readouterr().out
     assert "OLD" not in out
-    (row,) = [line.split() for line in out.splitlines() if line.startswith("조합3")]
-    assert row == ["조합3", TO_BYBIT, "10만원", "마진", "가능", "종목", "1", "2", "0", "30초", "40초", "+1.00%", "+1.00%", "0", "0", "0"]
+    row, causes = [line.split() for line in out.splitlines() if line.startswith("조합3")]
+    # 종목, 횟수, 미완결, 유지(평균, 중간, 최장, 총), 순수익(평균, 중간, 최고), 1/5/10분 이상
+    assert row == [
+        "조합3", "1", "2", "0", "30초", "30초", "40초", "1분", "0초",
+        "+1.00%", "+1.00%", "+1.00%", "0", "0", "0",
+    ]
+    assert causes == ["조합3", TO_BYBIT, "10만원", "마진", "가능", "종목", "-", "-", "-", "-"]
     store.close()
 
 
