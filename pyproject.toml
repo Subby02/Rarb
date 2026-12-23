@@ -1,0 +1,16 @@
+[project]
+name = "rarb"
+version = "0.1.0"
+description = "빗썸-바이비트 현물 차익 모니터"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "websockets>=17.4",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

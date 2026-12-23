@@ -1,0 +1,25 @@
+# install.sh가 @USER@, @DIR@을 채워 /etc/systemd/system/rarb.service로 설치합니다.
+[Unit]
+Description=Rarb Bithumb-Bybit arbitrage monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart="@DIR@/.venv/bin/python" -m rarb
+Environment=PYTHONUNBUFFERED=1
+# Ctrl+C와 같은 신호로 멈춰 진행 중인 기록을 정리하게 합니다.
+KillSignal=SIGINT
+TimeoutStopSec=15
+# 어떤 이유로 꺼져도 10초 뒤 다시 시작합니다. 설정이나 API 키 오류(2)만 예외입니다.
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=2
+# 평소 약 60MB를 씁니다. 비정상적으로 늘면 서버 전체가 멈추기 전에 이것만 다시 시작합니다.
+MemoryMax=400M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

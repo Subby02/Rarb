@@ -1,0 +1,3 @@
+TO_BITHUMB = "바이비트→빗썸"
+TO_BYBIT = "빗썸→바이비트"
+DIRECTIONS = (TO_BITHUMB, TO_BYBIT)
